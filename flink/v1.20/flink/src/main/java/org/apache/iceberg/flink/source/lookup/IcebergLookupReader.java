@@ -21,9 +21,8 @@ package org.apache.iceberg.flink.source.lookup;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.Collection;
 import java.util.List;
-import java.util.Map;
+import java.util.function.BiConsumer;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
@@ -43,7 +42,6 @@ import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
-import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -162,13 +160,19 @@ public class IcebergLookupReader implements Closeable, Serializable {
   }
 
   /**
-   * Reads the entire table data, used in ALL mode.
+   * Streams the entire table data, used in ALL mode.
    *
-   * @return the collection of cache entries for all data
+   * <p>Each row read is passed to {@code rowSink.accept(lookupKey, row)} without building an
+   * intermediate Map in memory, so it can work with off-heap caches such as {@link
+   * org.apache.iceberg.flink.source.lookup.RocksDBLookupCache} to avoid heap spikes when fully
+   * loading a large dimension table.
+   *
+   * @param rowSink the row sink, with arguments (lookupKey, fullRow)
    * @throws IOException if reading fails
    */
-  public Collection<IcebergLookupCache.CacheEntry> readAll() throws IOException {
+  public void readAll(BiConsumer<RowData, RowData> rowSink) throws IOException {
     Preconditions.checkState(initialized, "Reader not initialized, call open() first");
+    Preconditions.checkNotNull(rowSink, "Row sink cannot be null");
 
     LOG.info("Starting full table scan for ALL mode");
 
@@ -184,31 +188,18 @@ public class IcebergLookupReader implements Closeable, Serializable {
     // Build the table scan.
     TableScan scan = table.newScan().caseSensitive(caseSensitive).project(projectedSchema);
 
-    // Group by lookup key.
-    Map<RowData, List<RowData>> resultMap = Maps.newHashMap();
     long rowCount = 0;
 
     try (CloseableIterable<CombinedScanTask> tasksIterable = scan.planTasks()) {
       for (CombinedScanTask combinedTask : tasksIterable) {
         InputFilesDecryptor decryptor = new InputFilesDecryptor(combinedTask, io, encryption);
         for (FileScanTask task : combinedTask.files()) {
-          rowCount += readFileScanTask(task, resultMap, null, decryptor);
+          rowCount += readFileScanTask(task, rowSink, null, decryptor);
         }
       }
     }
 
-    LOG.info(
-        "Full table scan completed, read {} rows, grouped into {} keys",
-        rowCount,
-        resultMap.size());
-
-    // Convert to a collection of CacheEntry.
-    List<IcebergLookupCache.CacheEntry> entries = Lists.newArrayList();
-    for (Map.Entry<RowData, List<RowData>> entry : resultMap.entrySet()) {
-      entries.add(new IcebergLookupCache.CacheEntry(entry.getKey(), entry.getValue()));
-    }
-
-    return entries;
+    LOG.info("Full table scan completed, read {} rows", rowCount);
   }
 
   /**
@@ -309,16 +300,16 @@ public class IcebergLookupReader implements Closeable, Serializable {
   }
 
   /**
-   * Reads a FileScanTask and groups the results by key into a Map.
+   * Reads a FileScanTask and streams each row to the rowSink.
    *
    * @param task the FileScanTask
-   * @param resultMap the result map
+   * @param rowSink the row sink, with arguments (lookupKey, fullRow)
    * @param lookupKey an optional lookup key used for filtering
    * @return the number of rows read
    */
   private long readFileScanTask(
       FileScanTask task,
-      Map<RowData, List<RowData>> resultMap,
+      BiConsumer<RowData, RowData> rowSink,
       RowData lookupKey,
       InputFilesDecryptor decryptor)
       throws IOException {
@@ -347,8 +338,8 @@ public class IcebergLookupReader implements Closeable, Serializable {
         // Extract the lookup key.
         RowData key = extractLookupKey(copiedRow);
 
-        // Store grouped by key.
-        resultMap.computeIfAbsent(key, k -> Lists.newArrayList()).add(copiedRow);
+        // Stream the row to the sink.
+        rowSink.accept(key, copiedRow);
         rowCount++;
 
         // Add a debug log.

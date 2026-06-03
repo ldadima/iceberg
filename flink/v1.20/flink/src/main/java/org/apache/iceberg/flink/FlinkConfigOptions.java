@@ -179,4 +179,26 @@ public class FlinkConfigOptions {
           .intType()
           .defaultValue(3)
           .withDescription("Maximum number of retries when lookup query fails. Default is 3.");
+
+  public static final ConfigOption<String> LOOKUP_CACHE_TYPE =
+      ConfigOptions.key("lookup.cache.type")
+          .stringType()
+          .defaultValue("heap")
+          .withDescription(
+              Description.builder()
+                  .text("The storage backend for the ALL mode lookup cache:")
+                  .linebreak()
+                  .list(
+                      TextElement.text(
+                          "heap: stores all dimension-table rows in JVM heap memory (may cause OutOfMemoryError for large tables)"),
+                      TextElement.text(
+                          "rocksdb: stores rows off-heap in an embedded RocksDB instance on local disk, which avoids OOM at the cost of additional serialization overhead"))
+                  .build());
+
+  public static final ConfigOption<String> LOOKUP_ROCKSDB_PATH =
+      ConfigOptions.key("lookup.rocksdb.path")
+          .stringType()
+          .defaultValue(System.getProperty("java.io.tmpdir") + "/iceberg-lookup-rocksdb")
+          .withDescription(
+              "Local directory path for storing RocksDB data when 'lookup.cache.type' is set to 'rocksdb'. Each lookup function instance creates a unique subdirectory under this path. The directory is cleaned up when the lookup function is closed.");
 }

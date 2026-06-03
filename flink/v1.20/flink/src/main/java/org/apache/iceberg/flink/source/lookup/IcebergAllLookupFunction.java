@@ -27,15 +27,20 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.flink.annotation.Internal;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.metrics.Counter;
 import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.MetricGroup;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.TableFunction;
+import org.apache.flink.table.runtime.typeutils.InternalSerializers;
+import org.apache.flink.table.types.logical.RowType;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.flink.FlinkSchemaUtil;
 import org.apache.iceberg.flink.TableLoader;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,9 +73,11 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
   private final String[] lookupKeyNames;
   private final boolean caseSensitive;
   private final Duration reloadInterval;
+  private final String cacheType;
+  private final String rocksDbPath;
 
   // Runtime components
-  private transient IcebergLookupCache cache;
+  private transient LookupCache cache;
   private transient IcebergLookupReader reader;
   private transient ScheduledExecutorService reloadExecutor;
 
@@ -92,6 +99,8 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
    * @param lookupKeyNames the field names of the lookup keys
    * @param caseSensitive whether matching is case-sensitive
    * @param reloadInterval the cache refresh interval
+   * @param cacheType the cache backend type (heap or rocksdb)
+   * @param rocksDbPath the RocksDB data directory (used only when cacheType=rocksdb)
    */
   public IcebergAllLookupFunction(
       TableLoader tableLoader,
@@ -99,7 +108,9 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
       int[] lookupKeyIndices,
       String[] lookupKeyNames,
       boolean caseSensitive,
-      Duration reloadInterval) {
+      Duration reloadInterval,
+      String cacheType,
+      String rocksDbPath) {
     this.tableLoader = Preconditions.checkNotNull(tableLoader, "TableLoader cannot be null");
     this.projectedSchema =
         Preconditions.checkNotNull(projectedSchema, "ProjectedSchema cannot be null");
@@ -110,6 +121,8 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
     this.caseSensitive = caseSensitive;
     this.reloadInterval =
         Preconditions.checkNotNull(reloadInterval, "ReloadInterval cannot be null");
+    this.cacheType = Preconditions.checkNotNull(cacheType, "CacheType cannot be null");
+    this.rocksDbPath = rocksDbPath;
 
     Preconditions.checkArgument(lookupKeyIndices.length > 0, "At least one lookup key is required");
     Preconditions.checkArgument(
@@ -126,14 +139,8 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
     // Initialize metrics.
     initMetrics(context.getMetricGroup());
 
-    // Initialize the cache.
-    this.cache =
-        IcebergLookupCache.createAllCache(
-            IcebergLookupCache.CacheConfig.builder()
-                .ttl(Duration.ofDays(365)) // ALL mode does not use TTL
-                .maxRows(Long.MAX_VALUE)
-                .build());
-    cache.open();
+    // Initialize the cache (heap or rocksdb).
+    this.cache = createCache();
 
     // Initialize the reader.
     this.reader =
@@ -199,11 +206,16 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
           java.util.Arrays.toString(keys),
           getKeyTypes(keys),
           lookupKey,
-          cache.size());
+          cacheSize.get());
     }
 
     // Query from the cache.
-    List<RowData> results = cache.getFromAll(lookupKey);
+    List<RowData> results;
+    try {
+      results = cache.getRows(lookupKey);
+    } catch (IOException e) {
+      throw new UncheckedIOException("Failed to read from lookup cache", e);
+    }
 
     if (results != null && !results.isEmpty()) {
       hitCounter.inc();
@@ -214,7 +226,7 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
     } else {
       missCounter.inc();
       // In ALL mode a cache miss means the data does not exist; no extra query is needed.
-      LOG.warn("Lookup miss: key={}, cacheSize={}", lookupKey, cache.size());
+      LOG.warn("Lookup miss: key={}, cacheSize={}", lookupKey, cacheSize.get());
     }
   }
 
@@ -268,21 +280,14 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
     long startTime = System.currentTimeMillis();
 
     try {
-      cache.refreshAll(
-          () -> {
-            try {
-              return reader.readAll();
-            } catch (IOException e) {
-              throw new UncheckedIOException("Failed to read all data from Iceberg table", e);
-            }
-          });
+      long rowCount = reloadCache();
 
       long duration = System.currentTimeMillis() - startTime;
-      cacheSize.set(cache.size());
+      cacheSize.set(rowCount);
       lastRefreshTime.set(System.currentTimeMillis());
       refreshCounter.inc();
 
-      LOG.info("Full data load completed in {} ms, cache size: {}", duration, cache.size());
+      LOG.info("Full data load completed in {} ms, cache size: {}", duration, rowCount);
 
     } catch (Exception e) {
       refreshFailedCounter.inc();
@@ -297,27 +302,74 @@ public class IcebergAllLookupFunction extends TableFunction<RowData> {
     long startTime = System.currentTimeMillis();
 
     try {
-      cache.refreshAll(
-          () -> {
-            try {
-              return reader.readAll();
-            } catch (IOException e) {
-              throw new UncheckedIOException("Failed to read all data from Iceberg table", e);
-            }
-          });
+      long rowCount = reloadCache();
 
       long duration = System.currentTimeMillis() - startTime;
-      cacheSize.set(cache.size());
+      cacheSize.set(rowCount);
       lastRefreshTime.set(System.currentTimeMillis());
       refreshCounter.inc();
 
-      LOG.info("Cache refresh completed in {} ms, cache size: {}", duration, cache.size());
+      LOG.info("Cache refresh completed in {} ms, cache size: {}", duration, rowCount);
 
     } catch (Exception e) {
       refreshFailedCounter.inc();
       LOG.error("Failed to refresh cache, keeping existing data", e);
       // Do not throw; keep the existing cache to continue serving.
     }
+  }
+
+  /**
+   * Clears the cache and streams a full reload of the data from the Iceberg table.
+   *
+   * <p>Writes rows into the cache one at a time (without building an intermediate Map in memory),
+   * so the RocksDB cache can avoid heap spikes for large dimension tables.
+   *
+   * @return the number of rows loaded
+   */
+  private long reloadCache() throws IOException {
+    cache.clear();
+    AtomicLong rowCount = new AtomicLong(0);
+    reader.readAll(
+        (key, row) -> {
+          try {
+            cache.addRow(key, row);
+            rowCount.incrementAndGet();
+          } catch (IOException e) {
+            throw new UncheckedIOException("Failed to write row to lookup cache", e);
+          }
+        });
+    return rowCount.get();
+  }
+
+  /** Creates the cache backend based on the configuration (heap or rocksdb). */
+  private LookupCache createCache() {
+    if ("rocksdb".equalsIgnoreCase(cacheType)) {
+      LOG.info("Creating RocksDB (off-heap) lookup cache at {}", rocksDbPath);
+      RowType rowType = FlinkSchemaUtil.convert(projectedSchema);
+      RowType keyRowType = buildKeyRowType(rowType);
+      TypeSerializer<RowData> keySerializer = InternalSerializers.create(keyRowType);
+      TypeSerializer<RowData> rowSerializer = InternalSerializers.create(rowType);
+      return new RocksDBLookupCache(keySerializer, rowSerializer, rocksDbPath);
+    }
+
+    LOG.info("Creating heap lookup cache");
+    IcebergLookupCache heapCache =
+        IcebergLookupCache.createAllCache(
+            IcebergLookupCache.CacheConfig.builder()
+                .ttl(Duration.ofDays(365)) // ALL mode does not use TTL
+                .maxRows(Long.MAX_VALUE)
+                .build());
+    heapCache.open();
+    return heapCache;
+  }
+
+  /** Builds the key row type from the projected row type using the lookup key indices. */
+  private RowType buildKeyRowType(RowType rowType) {
+    List<RowType.RowField> keyFields = Lists.newArrayListWithCapacity(lookupKeyIndices.length);
+    for (int keyIndex : lookupKeyIndices) {
+      keyFields.add(rowType.getFields().get(keyIndex));
+    }
+    return new RowType(false, keyFields);
   }
 
   /** Starts the periodic refresh scheduler. */

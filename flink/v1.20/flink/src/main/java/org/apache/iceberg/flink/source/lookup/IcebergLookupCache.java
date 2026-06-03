@@ -29,6 +29,7 @@ import java.util.function.Supplier;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.table.data.RowData;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
+import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,7 +47,7 @@ import org.slf4j.LoggerFactory;
  * implementations.
  */
 @Internal
-public class IcebergLookupCache implements Serializable {
+public class IcebergLookupCache implements LookupCache, Serializable {
 
   private static final long serialVersionUID = 1L;
   private static final Logger LOG = LoggerFactory.getLogger(IcebergLookupCache.class);
@@ -166,6 +167,7 @@ public class IcebergLookupCache implements Serializable {
   }
 
   /** Closes the cache and releases resources. */
+  @Override
   public void close() {
     if (partialCache != null) {
       partialCache.invalidateAll();
@@ -258,6 +260,43 @@ public class IcebergLookupCache implements Serializable {
     List<RowData> result = primary.getIfPresent(wrappedKey);
     LOG.debug("getFromAll: key={}, found={}", wrappedKey, result != null);
     return result;
+  }
+
+  // -------------------------------------------------------------------------
+  //  LookupCache implementation (ALL mode, used by IcebergAllLookupFunction)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Appends rows one at a time to the ALL mode cache (the {@link LookupCache} interface).
+   *
+   * <p>Multiple rows under the same key are appended to the same list.
+   */
+  @Override
+  public void addRow(RowData key, RowData row) {
+    Preconditions.checkState(cacheMode == CacheMode.ALL, "addRow() is only for ALL mode");
+    Cache<RowDataKey, List<RowData>> primary = allCachePrimary.get();
+    Preconditions.checkNotNull(primary, "Cache not initialized, call open() first");
+    primary.asMap().computeIfAbsent(new RowDataKey(key), k -> Lists.newArrayList()).add(row);
+  }
+
+  /**
+   * Gets all rows for a key from the ALL mode cache (the {@link LookupCache} interface).
+   *
+   * @param key the lookup key
+   * @return the list of matching rows, or null if absent
+   */
+  @Override
+  public List<RowData> getRows(RowData key) {
+    return getFromAll(key);
+  }
+
+  /** Clears the ALL mode cache so it can be reloaded (the {@link LookupCache} interface). */
+  @Override
+  public void clear() {
+    Preconditions.checkState(cacheMode == CacheMode.ALL, "clear() is only for ALL mode");
+    Cache<RowDataKey, List<RowData>> primary = allCachePrimary.get();
+    Preconditions.checkNotNull(primary, "Cache not initialized, call open() first");
+    primary.invalidateAll();
   }
 
   /**

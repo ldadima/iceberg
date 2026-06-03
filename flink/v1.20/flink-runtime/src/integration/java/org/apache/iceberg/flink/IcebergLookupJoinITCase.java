@@ -56,15 +56,20 @@ public class IcebergLookupJoinITCase extends TestBase {
   @Parameter(index = 1)
   private String lookupMode;
 
+  @Parameter(index = 2)
+  private String cacheType;
+
   private volatile TableEnvironment tEnv;
 
-  @Parameters(name = "catalogName = {0}, lookupMode = {1}")
+  @Parameters(name = "catalogName = {0}, lookupMode = {1}, cacheType = {2}")
   public static List<Object[]> parameters() {
     return Arrays.asList(
-        // Hadoop catalog with PARTIAL mode
-        new Object[] {"testhadoop", "partial"},
-        // Hadoop catalog with ALL mode
-        new Object[] {"testhadoop", "all"});
+        // Hadoop catalog with PARTIAL mode (cache type does not apply, kept on heap)
+        new Object[] {"testhadoop", "partial", "heap"},
+        // Hadoop catalog with ALL mode, on-heap cache
+        new Object[] {"testhadoop", "all", "heap"},
+        // Hadoop catalog with ALL mode, off-heap RocksDB cache
+        new Object[] {"testhadoop", "all", "rocksdb"});
   }
 
   @Override
@@ -108,6 +113,7 @@ public class IcebergLookupJoinITCase extends TestBase {
   private void createDimTable() {
     Map<String, String> tableProps = createTableProps();
     tableProps.put("lookup.mode", lookupMode);
+    tableProps.put("lookup.cache.type", cacheType);
     tableProps.put("lookup.cache.ttl", "1m");
     tableProps.put("lookup.cache.max-rows", "1000");
     tableProps.put("lookup.cache.reload-interval", "30s");
@@ -221,6 +227,7 @@ public class IcebergLookupJoinITCase extends TestBase {
     // Create a multi-key dimension table.
     Map<String, String> tableProps = createTableProps();
     tableProps.put("lookup.mode", lookupMode);
+    tableProps.put("lookup.cache.type", cacheType);
 
     sql("DROP TABLE IF EXISTS dim_multi_key");
     sql(

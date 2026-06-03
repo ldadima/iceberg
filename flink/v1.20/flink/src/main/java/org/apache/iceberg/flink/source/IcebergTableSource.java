@@ -287,16 +287,19 @@ public class IcebergTableSource
     boolean asyncEnabled = isAsyncLookupEnabled();
     int asyncCapacity = getAsyncCapacity();
     int maxRetries = getMaxRetries();
+    String cacheType = getCacheType();
+    String rocksDbPath = getRocksDbPath();
 
     LOG.info(
-        "Lookup configuration - mode: {}, cacheTtl: {}, cacheMaxRows: {}, reloadInterval: {}, async: {}, asyncCapacity: {}, maxRetries: {}",
+        "Lookup configuration - mode: {}, cacheTtl: {}, cacheMaxRows: {}, reloadInterval: {}, async: {}, asyncCapacity: {}, maxRetries: {}, cacheType: {}",
         lookupMode,
         cacheTtl,
         cacheMaxRows,
         reloadInterval,
         asyncEnabled,
         asyncCapacity,
-        maxRetries);
+        maxRetries,
+        cacheType);
 
     // Create the corresponding LookupFunction based on the configuration.
     if (lookupMode == FlinkConfigOptions.LookupMode.ALL) {
@@ -308,7 +311,9 @@ public class IcebergTableSource
               lookupKeyIndices,
               lookupKeyNames,
               true, // caseSensitive
-              reloadInterval);
+              reloadInterval,
+              cacheType,
+              rocksDbPath);
       return TableFunctionProvider.of(lookupFunction);
 
     } else {
@@ -497,6 +502,24 @@ public class IcebergTableSource
       }
     }
     return readableConfig.get(FlinkConfigOptions.LOOKUP_MAX_RETRIES);
+  }
+
+  /** Gets the cache backend type (heap or rocksdb; only effective in ALL mode). */
+  private String getCacheType() {
+    String cacheTypeStr = properties.get("lookup.cache.type");
+    if (cacheTypeStr != null) {
+      return cacheTypeStr;
+    }
+    return readableConfig.get(FlinkConfigOptions.LOOKUP_CACHE_TYPE);
+  }
+
+  /** Gets the RocksDB data directory (only effective when cacheType=rocksdb). */
+  private String getRocksDbPath() {
+    String pathStr = properties.get("lookup.rocksdb.path");
+    if (pathStr != null) {
+      return pathStr;
+    }
+    return readableConfig.get(FlinkConfigOptions.LOOKUP_ROCKSDB_PATH);
   }
 
   /** Parses a Duration string. Supported formats: 10m, 1h, 30s, PT10M, etc. */
